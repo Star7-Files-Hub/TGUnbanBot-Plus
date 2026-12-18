@@ -44,13 +44,22 @@ function harness({ fetchImpl, cfImpl, state = new Map(), now = '2026-11-14T12:00
   return { env, worker: sandbox.worker, backup: sandbox.backup, config: sandbox.backupConfig, refreshQuota: sandbox.refreshQuota, calls, cfCalls, timers, logs, state, setNow(value) { now = value; } };
 }
 
+test('backup classifier stays disabled when CF_AI_MONITOR_ENABLED is not 1', async () => {
+  const h = harness({ cfImpl: async () => { throw new Error('cf down'); } });
+  assert.equal(h.config(h.env), null);
+  assert.equal((await h.backup(h.env, '测试')).error, 'backup_ai_unavailable');
+  const verdict = await h.worker.judgeAdWithAI(h.env, '测试');
+  assert.equal(verdict.isAd, false); assert.ok(verdict.error);
+  assert.equal(h.calls.length, 0);
+});
+
 test('gateway URL and key come only from runtime config and redirects are forbidden', async () => {
-  const h = harness();
+  const h = harness(); h.env.CF_AI_MONITOR_ENABLED = '1';
   const result = await h.backup(h.env, '测试广告');
   assert.equal(result.isAd, true);
   assert.equal(h.calls[0].url, 'https://backup.invalid/v1/chat/completions');
   assert.equal(h.calls[0].options.headers.Authorization, 'Bearer TEST-SECRET-NOT-REAL');
-  assert.equal(h.calls[0].options.redirect, 'manual');
+  assert.equal(h.calls[0].options.redirect, 'error');
   assert.ok(h.calls[0].options.signal instanceof AbortSignal);
   const body = JSON.parse(h.calls[0].options.body);
   assert.equal(body.model, 'DeepSeek-V4.1-Flash');
@@ -64,13 +73,13 @@ test('gateway URL and key come only from runtime config and redirects are forbid
 
 for (const url of ['http://backup.invalid/v1', 'ftp://backup.invalid/v1', 'https://user:pass@backup.invalid/v1', 'https://backup.invalid/v1?token=anything', 'https://backup.invalid/v1#fragment', 'not a url']) {
   test(`unsafe/malformed backup base is rejected: ${url}`, async () => {
-    const h = harness(); h.env.AI_API_BASE_URL = url;
+    const h = harness(); h.env.CF_AI_MONITOR_ENABLED = '1'; h.env.AI_API_BASE_URL = url;
     assert.equal((await h.backup(h.env, '测试')).error, 'backup_ai_unavailable');
     assert.equal(h.calls.length, 0);
   });
 }
 test('HTTP requires explicit opt-in and does not put token into URL', async () => {
-  const h = harness(); h.env.AI_API_BASE_URL = 'http://backup.invalid/v1/'; h.env.AI_ALLOW_INSECURE_HTTP = '1';
+  const h = harness(); h.env.CF_AI_MONITOR_ENABLED = '1'; h.env.AI_API_BASE_URL = 'http://backup.invalid/v1/'; h.env.AI_ALLOW_INSECURE_HTTP = '1';
   assert.equal((await h.backup(h.env, '测试')).isAd, true);
   assert.equal(h.calls[0].url, 'http://backup.invalid/v1/chat/completions');
   assert.ok(!h.calls[0].url.includes(h.env.AI_API_TOKEN));
@@ -84,21 +93,21 @@ for (const output of [
   { choices: [] },
 ]) {
   test(`unfinished/malformed gateway output cannot produce a punishment: ${JSON.stringify(output)}`, async () => {
-    const h = harness({ fetchImpl: async () => Response.json(output) });
+    const h = harness({ fetchImpl: async () => Response.json(output) }); h.env.CF_AI_MONITOR_ENABLED = '1';
     const result = await h.backup(h.env, '测试');
     assert.equal(result.isAd, false); assert.ok(result.error);
   });
 }
 for (const status of [301, 401, 429, 500]) {
   test(`gateway HTTP ${status} safely fails without logging response`, async () => {
-    const h = harness({ fetchImpl: async () => new Response('PRIVATE-RESPONSE', { status }) });
+    const h = harness({ fetchImpl: async () => new Response('PRIVATE-RESPONSE', { status }) }); h.env.CF_AI_MONITOR_ENABLED = '1';
     const result = await h.backup(h.env, 'PRIVATE-TEXT');
     assert.equal(result.isAd, false); assert.equal(result.error, 'backup_ai_request_failed');
     assert.equal(h.logs.length, 0); assert.equal(h.timers.length, 0);
   });
 }
 test('backup timeout aborts whole request and leaves no loose timer', async () => {
-  const h = harness({ fetchImpl: (_url, options) => new Promise((_resolve, reject) => options.signal.addEventListener('abort', () => reject(new Error('SECRET')))) });
+  const h = harness({ fetchImpl: (_url, options) => new Promise((_resolve, reject) => options.signal.addEventListener('abort', () => reject(new Error('SECRET')))) }); h.env.CF_AI_MONITOR_ENABLED = '1';
   const pending = h.backup(h.env, '测试');
   assert.equal(h.timers[0].delay, 12000);
   h.timers[0].callback();
@@ -106,13 +115,13 @@ test('backup timeout aborts whole request and leaves no loose timer', async () =
   assert.equal(result.error, 'backup_ai_request_failed'); assert.equal(h.timers.length, 0); assert.equal(h.logs.length, 0);
 });
 test('configured public backup model name override is honored', async () => {
-  const h = harness(); h.env.AI_FALLBACK_MODEL = 'test-model-name';
+  const h = harness(); h.env.CF_AI_MONITOR_ENABLED = '1'; h.env.AI_FALLBACK_MODEL = 'test-model-name';
   await h.backup(h.env, '测试');
   assert.equal(JSON.parse(h.calls[0].options.body).model, 'test-model-name');
 });
 test('oversized and non-JSON outputs cannot produce a verdict', async () => {
   for (const body of ['x'.repeat(65537), '<html>not JSON</html>']) {
-    const h = harness({ fetchImpl: async () => new Response(body) });
+    const h = harness({ fetchImpl: async () => new Response(body) }); h.env.CF_AI_MONITOR_ENABLED = '1';
     const result = await h.backup(h.env, '测试');
     assert.equal(result.isAd, false); assert.ok(result.error); assert.equal(h.logs.length, 0);
   }
@@ -123,7 +132,7 @@ function quotaState(value, day = '2026-11-14') {
 for (const state of [quotaState({ neurons: 9000 }), quotaState({ neurons: 10000 }), quotaState({ exhausted: true })]) {
   test(`account monitor near-limit/exhaustion snapshot switches across isolates: ${[...state.values()][0].value}`, async () => {
     for (let i = 0; i < 2; i++) {
-      const h = harness({ state });
+      const h = harness({ state }); h.env.CF_AI_MONITOR_ENABLED = '1';
       assert.equal((await h.worker.judgeAdWithAI(h.env, '测试')).isAd, true);
       assert.equal(h.cfCalls.length, 0); assert.equal(h.calls.length, 1);
     }
@@ -144,14 +153,14 @@ for (const [name, state] of [
 for (const error of [Object.assign(new Error('quota failure'), { code: 3036 }), new Error('AiError: 3036: quota exceeded')]) {
   test(`explicit 3036 persists UTC quota marker but never provider details: ${error.code || 'message'}`, async () => {
     const state = quotaState({ neurons: 8000 });
-    const first = harness({ state, cfImpl: async () => { throw error; } });
+    const first = monitorHarness({ state, cfImpl: async () => { throw error; } });
     assert.equal((await first.worker.judgeAdWithAI(first.env, '测试')).isAd, true);
     const persisted = JSON.parse(state.get('cloudflare_daily').value);
     assert.equal(persisted.exhausted, true); assert.equal(persisted.neurons, 8000);
-    const second = harness({ state });
+    const second = monitorHarness({ state });
     assert.equal((await second.worker.judgeAdWithAI(second.env, '测试')).isAd, true);
     assert.equal(second.cfCalls.length, 0);
-    const tomorrow = harness({ state, now: '2026-11-15T00:00:01Z' });
+    const tomorrow = monitorHarness({ state, now: '2026-11-15T00:00:01Z' });
     assert.equal((await tomorrow.worker.judgeAdWithAI(tomorrow.env, '测试')).isAd, false);
     assert.equal(tomorrow.cfCalls.length, 1);
     assert.equal(first.logs.length, 0);
@@ -159,19 +168,19 @@ for (const error of [Object.assign(new Error('quota failure'), { code: 3036 }), 
 }
 for (const error of [Object.assign(new Error('busy'), { code: 429 }), Object.assign(new Error('unavailable'), { code: 503 }), new Error('transport')]) {
   test(`temporary CF failure switches once without persisting daily exhaustion: ${error.code || 'network'}`, async () => {
-    const state = new Map();
-    const h = harness({ state, cfImpl: async () => { throw error; } });
+    const state = quotaState({ neurons: 100 });
+    const h = monitorHarness({ state, cfImpl: async () => { throw error; } });
     assert.equal((await h.worker.judgeAdWithAI(h.env, '测试')).isAd, true);
-    assert.equal(state.size, 0);
-    const retry = harness({ state });
+    assert.equal(JSON.parse(state.get('cloudflare_daily').value).exhausted, undefined);
+    const retry = monitorHarness({ state });
     await retry.worker.judgeAdWithAI(retry.env, '测试');
     assert.equal(retry.cfCalls.length, 1);
   });
 }
 test('D1 quota storage failure does not prevent current-request failover', async () => {
-  const h = harness({ dbFails: true, cfImpl: async () => { throw Object.assign(new Error('quota'), { code: 3036 }); } });
+  const h = monitorHarness({ dbFails: true, cfImpl: async () => { throw Object.assign(new Error('quota'), { code: 3036 }); } });
   assert.equal((await h.worker.judgeAdWithAI(h.env, '测试')).isAd, true);
-  assert.equal(h.calls.length, 1);
+  assert.ok(h.calls.some(c => c.url.endsWith('/chat/completions')));
 });
 test('malformed CF output falls back but still requires a valid backup label', async () => {
   const h = harness({ cfImpl: async () => ({ response: 'unknown' }), fetchImpl: async () => Response.json({ choices: [{ finish_reason: 'stop', message: { content: 'unknown' } }] }) });
@@ -179,8 +188,9 @@ test('malformed CF output falls back but still requires a valid backup label', a
   assert.equal(verdict.isAd, false); assert.ok(verdict.error); assert.equal(h.state.size, 0);
 });
 test('no AI binding can use configured backup; no backup preserves no_ai', async () => {
-  const h = harness(); delete h.env.AI;
+  const h = monitorHarness(); delete h.env.AI;
   assert.equal((await h.worker.judgeAdWithAI(h.env, '测试')).isAd, true);
+  h.env.CF_AI_MONITOR_ENABLED = '0';
   delete h.env.AI_API_TOKEN;
   assert.equal((await h.worker.judgeAdWithAI(h.env, '测试')).error, 'no_ai');
 });
@@ -214,7 +224,7 @@ test('monitor reads account-wide UTC aggregate then caches it for fresh isolates
   assert.equal(first.cfCalls.length, 1); assert.equal(first.calls.length, 1);
   const call = first.calls[0];
   assert.equal(call.url, ANALYTICS_URL); assert.equal(call.options.method, 'POST');
-  assert.equal(call.options.redirect, 'manual');
+  assert.equal(call.options.redirect, 'error');
   assert.equal(call.options.headers.Authorization, 'Bearer TEST-ANALYTICS-SECRET');
   const body = JSON.parse(call.options.body);
   assert.equal(body.variables.accountTag, 'a'.repeat(32));
