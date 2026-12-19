@@ -314,6 +314,28 @@ async function banMember(env, chatId, userId) {
 async function unbanMember(env, chatId, userId) {
 	return tgCall(env, 'unbanChatMember', { chat_id: chatId, user_id: userId, only_if_banned: true }).catch(() => null);
 }
+// 解除禁言：恢复普通成员发言权限。仅用于主人明确点击“误判/解封”后的回滚。
+async function unmuteMember(env, chatId, userId) {
+	if (env.__tgMock && typeof env.__tgMock.restrictChatMember !== 'function') return { ok: false, error: 'restrictChatMember unavailable' };
+	try {
+		return await tgCall(env, 'restrictChatMember', {
+			chat_id: chatId,
+			user_id: userId,
+			permissions: {
+				can_send_messages: true,
+				can_send_media_messages: true,
+				can_send_polls: true,
+				can_send_other_messages: true,
+				can_add_web_page_previews: true,
+				can_change_info: false,
+				can_invite_users: true,
+				can_pin_messages: false
+			}
+		});
+	} catch (e) {
+		return { ok: false, error: String(e?.message || e) };
+	}
+}
 
 // =============================================================================
 // 5. D1 表结构
@@ -832,7 +854,7 @@ async function detectAdOnMessage(env, message) {
 	if (pendingHit) {
 		await muteInCurrentGroup(env, chat.id, userId);
 		await openJoinHit(env, userId, chat.id, pendingHit, 'message');
-		await notifyFingerprintPending(env, config, userId, chat, pendingHit);
+		await notifyFingerprintPending(env, config, userId, chat, pendingHit, from);
 		return { action: 'mute', reason: 'fingerprint_pending', fingerprint: pendingHit };
 	}
 
@@ -877,7 +899,7 @@ async function detectAdOnMessage(env, message) {
 			if (mode === 'test' || autoNotify) {
 				await notifyAutoBan(env, config, chat, userId, name, reason + '（bot）', bodyText, {
 					mode, action: 'ban', ok: banned, deleted: sweep.deleted, deleteFailed: sweep.failed
-				});
+				}, from);
 			}
 			return { action: 'ban', mode, banned, deleted: sweep.deleted, deleteFailed: sweep.failed, reason: reasonCode, bot: true, semantic, llmJudge };
 		}
@@ -889,7 +911,7 @@ async function detectAdOnMessage(env, message) {
 			if (autoNotify) {
 				await notifyAutoBan(env, config, chat, userId, name, reason, bodyText, {
 					mode: 'ban', action: 'ban', ok: banned, deleted: sweep.deleted, deleteFailed: sweep.failed
-				});
+				}, from);
 			}
 			return { action: 'ban', mode: 'ban', banned, deleted: sweep.deleted, deleteFailed: sweep.failed, reason: reasonCode, semantic, llmJudge };
 		}
@@ -897,7 +919,7 @@ async function detectAdOnMessage(env, message) {
 		// 测试模式：删消息 + 禁言当前群 + 始终通知主人，由主人按需一键全群封禁。
 		await notifyAutoBan(env, config, chat, userId, name, reason, bodyText, {
 			mode: 'test', action: 'mute', ok: muted, deleted: sweep.deleted, deleteFailed: sweep.failed
-		});
+		}, from);
 		return { action: 'mute', mode: 'test', muted, deleted: sweep.deleted, deleteFailed: sweep.failed, reason: reasonCode, semantic, llmJudge };
 	}
 
@@ -938,11 +960,14 @@ async function getAutoActionMode(env) {
 	return (await getBotSetting(env, 'auto_action_mode', 'test')) === 'ban' ? 'ban' : 'test';
 }
 
-async function notifyAutoBan(env, config, chat, userId, userName, reason, preview, outcome = null) {
+async function notifyAutoBan(env, config, chat, userId, userName, reason, preview, outcome = null, knownUser = null, profile = null) {
+	const p = await resolveNotificationProfile(env, config, chat, userId, knownUser || { first_name: userName }, profile);
+	const displayName = p.name || userName || '';
 	const lines = [
 		`🤖 自动处置广告：`,
 		``,
-		`👤 用户 <code>${escapeHtml(userId)}</code>${userName ? `（${escapeHtml(userName)}）` : ''}`,
+		`👤 用户 <code>${escapeHtml(userId)}</code>${displayName ? `（${escapeHtml(displayName)}）` : ''}`,
+		...formatReportProfileLines(p),
 		`📍 群「${escapeHtml(chat?.title || chat?.id || '')}」`,
 		`🎯 原因：${escapeHtml(reason)}`
 	];
@@ -955,11 +980,16 @@ async function notifyAutoBan(env, config, chat, userId, userName, reason, previe
 		lines.push(`⚙️ 模式：${modeLabel}｜处置：${actionLabel}，${deleteLabel}`);
 	}
 	lines.push(`📄 内容：<code>${escapeHtml(String(preview || '').slice(0, 200))}</code>`);
-	const kb = { inline_keyboard: [[{ text: '✅ 确认并全群封禁 + 清扫消息', callback_data: `c:spam:${userId}` }]] };
+	const kb = { inline_keyboard: [[
+		{ text: '✅ 确认并全群封禁 + 清扫消息', callback_data: `c:spam:${userId}` },
+		{ text: '🚫 误判解封', callback_data: `c:undo:${chat?.id}:${userId}` }
+	]] };
 	await notifyOwners(env, config, lines.join('\n'), { reply_markup: kb });
 }
 
-async function notifyFingerprintPending(env, config, userId, chat, fingerprint) {
+async function notifyFingerprintPending(env, config, userId, chat, fingerprint, knownUser = null, profile = null) {
+	const p = await resolveNotificationProfile(env, config, chat, userId, knownUser, profile);
+	const displayName = p.name || '';
 	const kb = {
 		inline_keyboard: [[
 			{ text: '✅ 确认指纹并全群封禁', callback_data: `c:fp:${fingerprint.id}:confirm:${userId}` },
@@ -969,7 +999,8 @@ async function notifyFingerprintPending(env, config, userId, chat, fingerprint) 
 	await notifyOwners(env, config,
 		`👤 命中待确认指纹（<code>${escapeHtml(fingerprint.type || 'keyword')}</code>）：\n\n` +
 		`<code>${escapeHtml(fingerprint.value || fingerprint.norm_value)}</code>\n\n` +
-		`用户 <code>${userId}</code> · 群「${escapeHtml(chat?.title || chat?.id || '')}」\n` +
+		`用户 <code>${userId}</code>${displayName ? `（${escapeHtml(displayName)}）` : ''} · 群「${escapeHtml(chat?.title || chat?.id || '')}」\n` +
+		formatReportProfileLines(p).join('\n') + '\n' +
 		`已先禁言当前群。确认后该指纹下次再遇将自动全群封禁。`, { reply_markup: kb });
 }
 
@@ -1016,6 +1047,65 @@ async function readJoinProfile(env, chatId, userId, joinedUser) {
 			bio: bio === null ? null : bio.slice(0, 800), bioAvailable: bio !== null
 		};
 	} catch (_) { return null; }
+}
+function fallbackReportProfile(knownUser) {
+	const name = [knownUser?.first_name, knownUser?.last_name].filter(Boolean).join(' ').trim().slice(0, 300);
+	const username = typeof knownUser?.username === 'string' ? knownUser.username.replace(/^@/, '').slice(0, 64) : '';
+	// Bot API User objects do not carry bio; never guess it from message payload.
+	return { name, username, bio: null, bioAvailable: false };
+}
+async function readReportProfile(env, chatId, userId, knownUser = null) {
+	const fallback = fallbackReportProfile(knownUser);
+	const id = String(userId || '');
+	if (!id || chatId === undefined || chatId === null) return fallback;
+	const canCallMember = Boolean(env?.__tgMock?.getChatMember || env?.TELEGRAM_BOT_TOKEN);
+	const canCallChat = Boolean(env?.__tgMock?.getChat || env?.TELEGRAM_BOT_TOKEN);
+	// Avoid an unmocked network request in offline tests/environments without a bot token.
+	if (!canCallMember && !canCallChat) return fallback;
+	let user = {};
+	let bio = null;
+	if (canCallMember) {
+		try {
+			const result = await tgCall(env, 'getChatMember', { chat_id: chatId, user_id: id });
+			const member = result?.result;
+			if (result?.ok === true && String(member?.user?.id || '') === id) {
+				user = member.user || {};
+				if (typeof user.bio === 'string') bio = user.bio;
+				else if (typeof member.bio === 'string') bio = member.bio;
+			}
+		} catch (_) { /* Fall back to getChat and the message payload. */ }
+	}
+	// Bot API omits bio from ChatMember.user; Chat.bio is returned only by getChat.
+	// Best-effort only: never fabricate a bio when Telegram does not provide one.
+	if (bio === null && canCallChat) {
+		try {
+			const chatRes = await tgCall(env, 'getChat', { chat_id: id });
+			const chatBio = chatRes?.result?.bio;
+			if (chatRes?.ok === true && typeof chatBio === 'string') bio = chatBio;
+			if (!user.first_name && chatRes?.ok === true && chatRes?.result?.type === 'private') {
+				user = { ...chatRes.result, ...user };
+			}
+		} catch (_) { /* Bio is optional; unknown stays unknown. */ }
+	}
+	const own = (key) => typeof user[key] === 'string' && user[key] ? user[key] : (typeof knownUser?.[key] === 'string' ? knownUser[key] : '');
+	return {
+		name: [own('first_name'), own('last_name')].filter(Boolean).join(' ').trim().slice(0, 300) || fallback.name,
+		username: own('username').replace(/^@/, '').slice(0, 64) || fallback.username,
+		bio: bio === null ? null : bio.slice(0, 800),
+		bioAvailable: bio !== null
+	};
+}
+function formatReportProfileLines(profile) {
+	const p = profile || { name: '', username: '', bio: null, bioAvailable: false };
+	return [
+		`🔗 用户名：<code>${escapeHtml(p.username ? '@' + p.username : '未提供')}</code>`,
+		`📝 简介：<code>${escapeHtml(p.bioAvailable ? (p.bio || '空') : '未提供或无法获取（未知）')}</code>`
+	];
+}
+async function resolveNotificationProfile(env, config, chat, userId, knownUser = null, profile = null) {
+	if (profile) return profile;
+	if (!/^\d+$/.test(String(config?.primaryOwner || '').trim())) return fallbackReportProfile(knownUser);
+	return await readReportProfile(env, chat?.id, userId, knownUser);
 }
 async function classifyJoinProfile(env, userId, chat, joinedUser, config) {
 	if (!env.DB || !config.aiEnabled || !/^\d+$/.test(String(config.primaryOwner || ''))) return;
@@ -1111,7 +1201,7 @@ async function handleNewChatMembers(env, message) {
 		} else if (pending) {
 			await muteInCurrentGroup(env, chat.id, userId);
 			await openJoinHit(env, userId, chat.id, pending, 'join');
-			await notifyFingerprintPending(env, config, userId, chat, pending);
+			await notifyFingerprintPending(env, config, userId, chat, pending, m);
 		} else {
 			await classifyJoinProfile(env, userId, chat, m, config);
 		}
@@ -1367,7 +1457,7 @@ async function handleSpam(env, message, arg, config, isOwner, ctx) {
 		});
 		await env.DB.prepare("INSERT INTO ad_spam_reports (target_user_id, chat_id, reporter_id, message_json, status, created_at) VALUES (?, ?, ?, ?, 'open', ?)")
 			.bind(targetId, String(chat.id), getMessageActorId(message), reportMessageJson, nowSeconds()).run();
-		await notifySpamForApproval(env, config, chat, targetId, adText, getMessageActorId(message));
+		await notifySpamForApproval(env, config, chat, targetId, adText, getMessageActorId(message), replied.from);
 		const lines = [`✅ 已在本群封禁 <code>${targetId}</code> 并清扫消息 ${sweep.deleted} 条`];
 		if (sweep.failed > 0) lines.push(`⚠️ ${sweep.failed} 条清扫失败`);
 		if (!banRes?.ok) lines.push(`⚠️ 封禁失败：${banRes?.description || ''}`);
@@ -1421,11 +1511,19 @@ async function handleSpamByIds(env, message, ids, arg, config, isOwner, ctx) {
 	return sendGroupReceipt(env, chat, lines.join('\n'), ctx);
 }
 
-async function notifySpamForApproval(env, config, chat, targetId, adText, reporterId) {
-	const kb = { inline_keyboard: [[{ text: '✅ 确认并全群封禁 + 清扫消息', callback_data: `c:spam:${targetId}` }]] };
+async function notifySpamForApproval(env, config, chat, targetId, adText, reporterId, knownUser = null, profile = null) {
+	const p = await resolveNotificationProfile(env, config, chat, targetId, knownUser, profile);
+	const kb = {
+		inline_keyboard: [[
+			{ text: '✅ 确认并全群封禁 + 清扫消息', callback_data: `c:spam:${targetId}` },
+			{ text: '🚫 误判解封', callback_data: `c:undo:${chat?.id}:${targetId}` }
+		]]
+	};
 	await notifyOwners(env, config,
 		`⚠️ 群管理员 <code>${reporterId}</code> 在「${escapeHtml(chat?.title || chat?.id || '')}」用 /spam 上报：\n\n` +
-		`🎯 目标：<code>${targetId}</code>\n📄 内容：<code>${escapeHtml((adText || '(空)').slice(0, 300))}</code>\n\n` +
+		`🎯 目标：<code>${targetId}</code>${p.name ? `（${escapeHtml(p.name)}）` : ''}\n` +
+		formatReportProfileLines(p).join('\n') + '\n' +
+		`📄 内容：<code>${escapeHtml((adText || '(空)').slice(0, 300))}</code>\n\n` +
 		`本群已封禁并清扫该用户消息。只有主人确认后才全群封禁。`, { reply_markup: kb });
 }
 
@@ -1776,27 +1874,33 @@ async function handleAd(env, message, config, ctx) {
 	if (verdict.isAd) {
 		const targetIsBot = Boolean(replied.from?.is_bot);
 		// bot 发的广告没法 restrict，直接封禁 + 清扫，避免「广告 bot 又回一条」。
-		if (targetIsBot) await banMember(env, chat.id, targetId).catch(() => null);
-		else await muteInCurrentGroup(env, chat.id, targetId);
+		if (targetIsBot) {
+			const banRes = await banMember(env, chat.id, targetId).catch(() => null);
+			if (banRes?.ok === true) await recordBanScope(env, targetId, chat.id, 'ad_bot');
+		} else await muteInCurrentGroup(env, chat.id, targetId);
 		const sweep = await sweepUserMessages(env, chat.id, targetId, [replied.message_id]);
-		await notifyAdReport(env, config, chat, getMessageActorId(message), targetId, targetName, adText, true);
+		await notifyAdReport(env, config, chat, getMessageActorId(message), targetId, targetName, adText, true, replied.from);
 		const actionText = targetIsBot ? '已封禁' : '已禁言';
 		const lines = [`🤖 AI 判定为广告：${actionText} <code>${escapeHtml(targetName)}</code> 并删除引用消息 ${sweep.deleted} 条`];
 		if (sweep.failed > 0) lines.push(`⚠️ ${sweep.failed} 条清扫失败`);
 		lines.push('已推送主人。');
 		return sendGroupReceipt(env, chat, lines.join('\n'), ctx);
 	}
-	await notifyAdReport(env, config, chat, getMessageActorId(message), targetId, targetName, adText, false);
+	await notifyAdReport(env, config, chat, getMessageActorId(message), targetId, targetName, adText, false, replied.from);
 	return sendGroupReceipt(env, chat, '🤖 AI 判定：不是广告（已推送主人复核）。', ctx);
 }
 
-async function notifyAdReport(env, config, chat, reporterId, targetId, targetName, adText, isAd) {
-	const kb = isAd
-		? { inline_keyboard: [[{ text: '✅ 确认并全群封禁 + 清扫消息', callback_data: `c:spam:${targetId}` }]] }
-		: undefined;
+async function notifyAdReport(env, config, chat, reporterId, targetId, targetName, adText, isAd, knownUser = null, profile = null) {
+	const p = await resolveNotificationProfile(env, config, chat, targetId, knownUser, profile);
+	const displayName = p.name || targetName || '';
+	const kb = { inline_keyboard: [[
+		{ text: isAd ? '✅ 确认并全群封禁 + 清扫消息' : '✅ 全群封禁', callback_data: `c:spam:${targetId}` },
+		{ text: isAd ? '🚫 误判解封' : '🚫 误判，忽略', callback_data: `c:undo:${chat?.id}:${targetId}:${isAd ? '1' : '0'}` }
+	]] };
 	await notifyOwners(env, config,
 		`📢 群成员 <code>${reporterId}</code> 在「${escapeHtml(chat?.title || chat?.id || '')}」用 /ad 举报：\n\n` +
-		`🎯 被举报人：<code>${escapeHtml(targetName)}</code>（<code>${targetId}</code>）\n` +
+		`🎯 被举报人：<code>${escapeHtml(displayName)}</code>（<code>${targetId}</code>）\n` +
+		formatReportProfileLines(p).join('\n') + '\n' +
 		`🤖 AI 判定：${isAd ? '广告 ✅' : '非广告 🚫'}\n` +
 		`📄 正文：<code>${escapeHtml((adText || '(空)').slice(0, 300))}</code>`, { reply_markup: kb });
 }
@@ -2039,12 +2143,59 @@ async function handleCallback(env, callback) {
 				`✅ 指纹已确认，用户 <code>${userId}</code> 已全群封禁。\n${renderBanAllReceipt(result)}`).catch(() => {});
 		} else {
 			await retireFingerprint(env, fpId);
+			let hit = null;
+			try {
+				hit = await env.DB.prepare("SELECT chat_id FROM ad_join_hits WHERE fingerprint_id = ? AND user_id = ? AND status = 'open' ORDER BY id DESC LIMIT 1")
+					.bind(fpId, userId).first();
+			} catch (_) { /* 旧记录缺失不影响忽略指纹。 */ }
+			let unmuted = false;
+			if (hit?.chat_id) unmuted = (await unmuteMember(env, hit.chat_id, userId))?.ok === true;
 			await env.DB.prepare("UPDATE ad_join_hits SET status = 'dismissed' WHERE fingerprint_id = ? AND user_id = ? AND status = 'open'")
 				.bind(fpId, userId).run();
 			await editMessageText(env, callback.message?.chat?.id, callback.message?.message_id,
-				`🚫 已忽略，指纹停用，用户 <code>${userId}</code> 不再因此被处置。`).catch(() => {});
+				`🚫 已忽略，指纹停用，用户 <code>${userId}</code> 不再因此被处置。` +
+				(hit?.chat_id ? (unmuted ? '\n🔓 已解除本群禁言。' : '\n⚠️ 本群解除禁言未生效，请人工核查。') : '')).catch(() => {});
 		}
 		await tgCall(env, 'answerCallbackQuery', { callback_query_id: callback.id });
+		return;
+	}
+
+	m = data.match(/^c:undo:(-?\d+):(\d+)(?::([01]))?$/);
+	if (m) {
+		const chatId = m[1];
+		const userId = m[2];
+		const wasAd = m[3] !== '0';
+		if (!isPrimaryOwner(from?.id, config)) {
+			await tgCall(env, 'answerCallbackQuery', { callback_query_id: callback.id, text: '仅第一主人可操作', show_alert: true });
+			return;
+		}
+		if (!wasAd) {
+			await editMessageText(env, callback.message?.chat?.id, callback.message?.message_id,
+				`🚫 已忽略本次非广告判定，用户 <code>${userId}</code> 未执行任何处置。`).catch(() => {});
+			await tgCall(env, 'answerCallbackQuery', { callback_query_id: callback.id, text: '已忽略' });
+			return;
+		}
+		// 误判解封：仅解除当前群封禁/禁言、清除本群台账与待确认上报；
+		// 只有该用户已无其他群封禁记录时，才移除 spam 来源黑名单，避免误清手工 /ban 或其他群处置。
+		const scopeRow = await env.DB.prepare('SELECT 1 AS x FROM ad_ban_scope WHERE user_id = ? AND chat_id = ?').bind(userId, chatId).first();
+		const wasBanned = Boolean(scopeRow);
+		const unbanRes = wasBanned ? await unbanMember(env, chatId, userId) : null;
+		const unmuteRes = wasBanned ? null : await unmuteMember(env, chatId, userId);
+		await env.DB.prepare('DELETE FROM ad_ban_scope WHERE user_id = ? AND chat_id = ?').bind(userId, chatId).run();
+		const remainingScope = await env.DB.prepare('SELECT 1 AS x FROM ad_ban_scope WHERE user_id = ? LIMIT 1').bind(userId).first();
+		if (!remainingScope) await env.DB.prepare("DELETE FROM blacklist WHERE user_id = ? AND reason = 'spam'").bind(userId).run();
+		await env.DB.prepare("UPDATE ad_spam_reports SET status = 'dismissed' WHERE target_user_id = ? AND chat_id = ? AND status = 'open'").bind(userId, String(chatId)).run();
+		const lines = [
+			'♻️ 已按误判解封',
+			`👤 用户：<code>${userId}</code>`,
+			`📍 群：<code>${chatId}</code>`,
+			wasBanned
+				? `✅ 解封：${unbanRes?.ok === true ? '成功' : '未生效（可能未封禁）'}`
+				: `🔓 解除禁言：${unmuteRes?.ok === true ? '成功' : '未生效（可能未禁言）'}`,
+			'已清除本群封禁台账与待确认上报。'
+		];
+		await editMessageText(env, callback.message?.chat?.id, callback.message?.message_id, lines.join('\n')).catch(() => {});
+		await tgCall(env, 'answerCallbackQuery', { callback_query_id: callback.id, text: '已按误判解封' });
 		return;
 	}
 
