@@ -33,12 +33,42 @@ test('reviewed own verbatim phrase becomes pending ad_phrase and sample, not ide
   const samples=await rows(h,'ad_samples'); assert.equal(samples.length,1); assert.ok(!samples[0].sample_text.includes('ordinary_user'));
   const prompt=h.ai.find(c=>!c.model.includes('bge')).options; assert.equal(prompt.max_tokens,512); assert.ok(prompt.messages[1].content.includes(phrase)); assert.ok(!prompt.messages[1].content.includes('ordinary_user'));
 });
-for (const answer of [ {is_ad:false,candidates:[]},{is_ad:true,candidates:['usdt']},{is_ad:true,candidates:['出售普通账号']},{is_ad:true,candidates:['高价收购实名号联系 @someone']},{is_ad:true,candidates:['高价收购实名号联系https://invalid.test']},{is_ad:true,candidates:['高价收购实名号四件套完全不存在']},{is_ad:true,candidates:[phrase],reason:'ad'}, {is_ad:'true',candidates:[phrase]}, {is_ad:true,candidates:[phrase,phrase,phrase,phrase]}, new Error('secret provider failure')]) {
- test('rejected or erroneous reviewer creates zero learning: '+JSON.stringify(answer),async()=>{ const h=harness(answer); await w.adDetectionReady(h.env); await w.learnPrecisionSpam(h.env,target()); assert.equal((await rows(h,'ad_fingerprints')).length,0); assert.equal((await rows(h,'ad_samples')).length,0); });
+const broadBody = '高价收购实名号四件套，长期招代理，日结不拖欠';
+test('semantic sample is the full own body while fingerprint is only the short reviewed phrase', async () => {
+  const h=harness({is_ad:true,candidates:[phrase]}); await w.adDetectionReady(h.env);
+  const r=await w.learnPrecisionSpam(h.env,target(broadBody));
+  assert.equal(r.learned,1); assert.equal(r.samplesAdded,1);
+  const fp=await rows(h,'ad_fingerprints'); assert.equal(fp.length,1); assert.equal(fp[0].value,phrase);
+  const samples=await rows(h,'ad_samples'); assert.equal(samples.length,1); assert.equal(samples[0].sample_text,broadBody);
+});
+for (const answer of [ {is_ad:false,candidates:[]},{is_ad:true,candidates:[phrase],reason:'ad'}, {is_ad:'true',candidates:[phrase]}, {is_ad:true,candidates:[phrase,phrase,phrase,phrase]}, new Error('secret provider failure')]) {
+ test('rejected or erroneous reviewer creates zero learning: '+JSON.stringify(answer),async()=>{ const h=harness(answer); await w.adDetectionReady(h.env); await w.learnPrecisionSpam(h.env,target(broadBody)); assert.equal((await rows(h,'ad_fingerprints')).length,0); assert.equal((await rows(h,'ad_samples')).length,0); });
 }
-for (const msg of [target('举报这个广告',{quote:{text:phrase}}),target('警惕骗子',{reply_to_message:{text:phrase}}),target(phrase,{entities:[{type:'blockquote',offset:0,length:phrase.length}]}),target('> '+phrase),target('/spam '+phrase),target('普通正文',{contact:{first_name:phrase}}),target('普通正文',{from:{id:555,first_name:phrase,username:'bad_handle'}}),target(phrase,{quote:{text:phrase}}),target(phrase,{from:{id:555,first_name:'实名号',username:'ordinary_user'}})]) {
- test('quotes/contact/name/identity never enroll: '+JSON.stringify(msg),async()=>{const h=harness(); await w.adDetectionReady(h.env); await w.learnPrecisionSpam(h.env,msg); assert.equal((await rows(h,'ad_fingerprints')).length,0);assert.equal((await rows(h,'ad_samples')).length,0);});
+for (const answer of [ {is_ad:true,candidates:['usdt']},{is_ad:true,candidates:['出售普通账号']},{is_ad:true,candidates:['高价收购实名号联系 @someone']},{is_ad:true,candidates:['高价收购实名号联系https://invalid.test']},{is_ad:true,candidates:['高价收购实名号四件套完全不存在']}]) {
+ test('approved reviewer without a valid short phrase still stores the broad own body: '+JSON.stringify(answer),async()=>{ const h=harness(answer); await w.adDetectionReady(h.env); const r=await w.learnPrecisionSpam(h.env,target(broadBody)); assert.equal(r.learned,0); assert.equal(r.samplesAdded,1); assert.equal((await rows(h,'ad_fingerprints')).length,0); const samples=await rows(h,'ad_samples'); assert.equal(samples.length,1); assert.equal(samples[0].sample_text,broadBody); });
 }
+for (const [label, msg, ownBody] of [
+  ['quote', target('举报这个广告',{quote:{text:phrase}}), '举报这个广告'],
+  ['reply_to_message', target('警惕骗子',{reply_to_message:{text:phrase}}), '警惕骗子'],
+  ['contact name', target('普通正文',{contact:{first_name:phrase}}), '普通正文'],
+  ['sender identity', target('普通正文',{from:{id:555,first_name:phrase,username:'bad_handle'}}), '普通正文'],
+]) {
+ test('quoted/contact/identity content never enters fingerprints or the semantic sample: '+label,async()=>{const h=harness(); await w.adDetectionReady(h.env); await w.learnPrecisionSpam(h.env,msg); assert.equal((await rows(h,'ad_fingerprints')).length,0); const samples=await rows(h,'ad_samples'); assert.equal(samples.length,1); assert.equal(samples[0].sample_text,ownBody); assert.ok(!samples[0].sample_text.includes(phrase));});
+}
+for (const [label, msg] of [
+  ['blockquote entity', target(phrase,{entities:[{type:'blockquote',offset:0,length:phrase.length}]})],
+  ['quoted line', target('> '+phrase)],
+  ['slash command', target('/spam '+phrase)],
+]) {
+ test('own text removed by quote/command filtering creates no learning: '+label,async()=>{const h=harness(); await w.adDetectionReady(h.env); await w.learnPrecisionSpam(h.env,msg); assert.equal((await rows(h,'ad_fingerprints')).length,0); assert.equal((await rows(h,'ad_samples')).length,0);});
+}
+test('candidate overlapping quoted text or sender identity is not learned as a fingerprint', async () => {
+  for (const msg of [target(phrase,{quote:{text:phrase}}), target(phrase,{from:{id:555,first_name:'实名号',username:'ordinary_user'}})]) {
+    const h=harness(); await w.adDetectionReady(h.env); await w.learnPrecisionSpam(h.env,msg);
+    assert.equal((await rows(h,'ad_fingerprints')).length,0);
+    const samples=await rows(h,'ad_samples'); assert.equal(samples.length,1); assert.equal(samples[0].sample_text,phrase);
+  }
+});
 test('ad_phrase substring match requires own_body; name, username, quote keyword do not match',async()=>{const h=harness();await w.adDetectionReady(h.env);await w.learnPrecisionSpam(h.env,target());
  for(const type of ['name','username','keyword','card_name']) assert.equal((await w.matchFingerprints(h.env,[{type,value:'前缀'+phrase+'后缀'}])).length,0);
  assert.equal((await w.matchFingerprints(h.env,[{type:'own_body',value:'前缀'+phrase+'后缀'}])).length,1);
@@ -66,6 +96,6 @@ test('independent evidence uses disjoint spans, never overlapping income terms',
  for(const value of ['日入1234联系本人','日入1234月入5678联系本人','月入1234日入1234长期联系','网赚日入1234联系本人']) assert.equal(w.isPrecisionPhrase(value),false,value);
  for(const value of ['日入1234四件套联系本人','高价收购实名号联系本人','长期出售USDT联系本人','日入1234博彩招代理联系']) assert.equal(w.isPrecisionPhrase(value),true,value);
 });
-test('AI approval cannot bypass overlapping-only deterministic evidence',async()=>{const value='日入1234联系本人';const h=harness({is_ad:true,candidates:[value]});await w.adDetectionReady(h.env);await w.learnPrecisionSpam(h.env,target(value));assert.equal((await rows(h,'ad_fingerprints')).length,0);assert.equal((await rows(h,'ad_samples')).length,0);});
+test('AI approval cannot bypass overlapping-only deterministic evidence for fingerprints, but still stores the broad body',async()=>{const value='日入1234联系本人';const h=harness({is_ad:true,candidates:[value]});await w.adDetectionReady(h.env);await w.learnPrecisionSpam(h.env,target(value));assert.equal((await rows(h,'ad_fingerprints')).length,0);const samples=await rows(h,'ad_samples');assert.equal(samples.length,1);assert.equal(samples[0].sample_text,value);});
 test('manual addword remains explicit and can store administrator-chosen keywords',async()=>{const h=harness();await w.adDetectionReady(h.env);await w.handleCommand(h.env,{text:'/addword usdt',chat:{id:999,type:'private'},from:{id:999}});const fp=await rows(h,'ad_fingerprints');assert.equal(fp.length,1);assert.equal(fp[0].type,'keyword');assert.equal(fp[0].status,'confirmed');});
 test('join_profile prompt is distinct conservative binary task; precision schema is closed',async()=>{const join=w.reviewTasks('资料','join_profile'),msg=w.reviewTasks('正文');assert.notEqual(join.messages[0].content,msg.messages[0].content);assert.ok(join.messages[0].content.includes('无法确定必须ok'));assert.equal(w.parsePrecisionLearningResponse({response:'{"is_ad":false,"candidates":[],"extra":1}'}).error,'invalid_ai_response');});

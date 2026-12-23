@@ -80,7 +80,7 @@ test('owner confirmation learns reviewed phrase and closes the report', async ()
   assert.ok(String(edited.body.text).includes('🧠 已加 AI 语义样本:1 条(来源 /spam 人工判定)'));
 });
 
-test('owner confirmation receipt omits learning lines when no phrase is learned', async () => {
+test('owner confirmation learns the broad own body as semantic sample even without a valid short phrase', async () => {
   const h = harness();
   await worker.adDetectionReady(h.env);
   h.env.AI.run = async (model) => String(model).includes('bge-m3')
@@ -92,6 +92,29 @@ test('owner confirmation receipt omits learning lines when no phrase is learned'
     id: 'cb2', data: 'c:spam:' + TARGET,
     from: { id: OWNER, is_bot: false, first_name: '主人' },
     message: { chat: { id: OWNER, type: 'private' }, message_id: 9002 },
+  });
+  assert.equal(rows(h, 'ad_fingerprints').length, 0);
+  const samples = rows(h, 'ad_samples');
+  assert.equal(samples.length, 1);
+  assert.equal(samples[0].sample_text, phrase);
+  const edited = h.calls.find(c => c.method === 'editMessageText');
+  assert.ok(edited);
+  assert.ok(!String(edited.body.text).includes('已学习广告指纹'));
+  assert.ok(String(edited.body.text).includes('🧠 已加 AI 语义样本:1 条(来源 /spam 人工判定)'));
+});
+
+test('owner confirmation receipt omits learning lines when the reviewer rejects the message', async () => {
+  const h = harness();
+  await worker.adDetectionReady(h.env);
+  h.env.AI.run = async (model) => String(model).includes('bge-m3')
+    ? { data: [[1, 0, 0]] }
+    : { response: JSON.stringify({ is_ad: false, candidates: [] }) };
+  const config = { primaryOwner: OWNER, primaryGroup: GROUP, ownerIds: new Set([OWNER]), groupIds: new Set([GROUP]) };
+  await worker.handleSpam(h.env, adminMsg(), '', config, false, { waitUntil() {} });
+  await worker.handleCallback(h.env, {
+    id: 'cb3', data: 'c:spam:' + TARGET,
+    from: { id: OWNER, is_bot: false, first_name: '主人' },
+    message: { chat: { id: OWNER, type: 'private' }, message_id: 9003 },
   });
   assert.equal(rows(h, 'ad_fingerprints').length, 0);
   assert.equal(rows(h, 'ad_samples').length, 0);
