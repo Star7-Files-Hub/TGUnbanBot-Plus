@@ -74,5 +74,29 @@ test('owner confirmation learns reviewed phrase and closes the report', async ()
   assert.equal(fps[0].status, 'pending');
   assert.equal(rows(h, 'ad_samples').length, 1);
   assert.equal(rows(h, 'ad_spam_reports')[0].status, 'confirmed');
-  assert.ok(h.calls.some(c => c.method === 'editMessageText'));
+  const edited = h.calls.find(c => c.method === 'editMessageText');
+  assert.ok(edited);
+  assert.ok(String(edited.body.text).includes('🧬 已学习广告指纹:1 条(来源 /spam 人工判定)'));
+  assert.ok(String(edited.body.text).includes('🧠 已加 AI 语义样本:1 条(来源 /spam 人工判定)'));
+});
+
+test('owner confirmation receipt omits learning lines when no phrase is learned', async () => {
+  const h = harness();
+  await worker.adDetectionReady(h.env);
+  h.env.AI.run = async (model) => String(model).includes('bge-m3')
+    ? { data: [[1, 0, 0]] }
+    : { response: JSON.stringify({ is_ad: true, candidates: ['日入1234联系本人'] }) };
+  const config = { primaryOwner: OWNER, primaryGroup: GROUP, ownerIds: new Set([OWNER]), groupIds: new Set([GROUP]) };
+  await worker.handleSpam(h.env, adminMsg(), '', config, false, { waitUntil() {} });
+  await worker.handleCallback(h.env, {
+    id: 'cb2', data: 'c:spam:' + TARGET,
+    from: { id: OWNER, is_bot: false, first_name: '主人' },
+    message: { chat: { id: OWNER, type: 'private' }, message_id: 9002 },
+  });
+  assert.equal(rows(h, 'ad_fingerprints').length, 0);
+  assert.equal(rows(h, 'ad_samples').length, 0);
+  const edited = h.calls.find(c => c.method === 'editMessageText');
+  assert.ok(edited);
+  assert.ok(!String(edited.body.text).includes('已学习广告指纹'));
+  assert.ok(!String(edited.body.text).includes('已加 AI 语义样本'));
 });

@@ -659,22 +659,30 @@ function parsePrecisionLearningResponse(response) {
 	return { is_ad: value.is_ad, candidates: value.candidates };
 }
 async function learnPrecisionSpam(env, message) {
+	const empty = { learned: 0, samplesAdded: 0, samplesNew: 0, samplesMerged: 0 };
 	const own = getOwnLearningText(message);
-	if (!own || /^\s*\//.test(own)) return { learned: 0 };
+	if (!own || /^\s*\//.test(own)) return empty;
 	try {
 		const reviewed = await judgeAdWithAI(env, own, 'precision_learn');
-		if (reviewed.error || reviewed.is_ad !== true) return { learned: 0 };
+		if (reviewed.error || reviewed.is_ad !== true) return empty;
 		const quote = getQuotedText(message);
 		const identities = [message?.from?.first_name, message?.from?.last_name, message?.from?.username].filter(Boolean).map(normalizeAdText);
 		const phrases = [...new Set(reviewed.candidates)].filter(value => isPrecisionPhrase(value) && own.includes(value)
 			&& (!quote || !normalizeAdText(quote).includes(normalizeAdText(value)))
 			&& !identities.some(identity => identity && normalizeAdText(value).includes(identity)));
-		if (!phrases.length) return { learned: 0 };
+		if (!phrases.length) return empty;
 		const result = await learnFingerprints(env, phrases.map(value => ({ type: 'ad_phrase', value })), { source: 'spam_reviewed' });
 		// Samples contain only approved source excerpts, never whole mixed/quoted messages.
-		for (const phrase of phrases) await addAdSample(env, phrase, { source: 'spam_reviewed', computeEmbedding: true });
-		return result;
-	} catch (_) { return { learned: 0 }; }
+		let samplesAdded = 0, samplesNew = 0, samplesMerged = 0;
+		for (const phrase of phrases) {
+			const sample = await addAdSample(env, phrase, { source: 'spam_reviewed', computeEmbedding: true });
+			if (sample?.ok !== true) continue;
+			samplesAdded++;
+			if (sample.added) samplesNew++;
+			else if (sample.merged) samplesMerged++;
+		}
+		return { learned: Number(result?.learned || 0), samplesAdded, samplesNew, samplesMerged };
+	} catch (_) { return empty; }
 }
 
 async function confirmFingerprint(env, fingerprintId, by) {
@@ -2206,19 +2214,24 @@ async function handleCallback(env, callback) {
 		const result = await banAllGroups(env, userId, config, 'spam_confirm');
 		const sweep = await sweepUserMessagesAllGroups(env, userId, config, null, null);
 		// 管理员上报后，主人确认时按同样的精准策略学习，学习失败不回滚封禁。
+		let learning = { learned: 0, samplesAdded: 0, samplesNew: 0, samplesMerged: 0 };
 		const report = await env.DB.prepare("SELECT id, message_json FROM ad_spam_reports WHERE target_user_id = ? AND status = 'open' ORDER BY id DESC LIMIT 1")
 			.bind(userId).first();
 		if (report) {
 			try {
 				const parsed = JSON.parse(report.message_json);
-				if (parsed && typeof parsed === 'object') await learnPrecisionSpam(env, parsed);
+				if (parsed && typeof parsed === 'object') learning = await learnPrecisionSpam(env, parsed);
 			} catch (_) { /* 保存的原文损坏不影响封禁确认。 */ }
 			await env.DB.prepare("UPDATE ad_spam_reports SET status = 'confirmed' WHERE id = ?").bind(report.id).run();
 		}
 		const sweepNote = sweep.failed > 0 ? `\n⚠️ ${sweep.failed} 条清扫失败` : '';
+		const learnLines = [];
+		if (Number(learning?.learned || 0) > 0) learnLines.push(`🧬 已学习广告指纹:${Number(learning.learned)} 条(来源 /spam 人工判定)`);
+		if (Number(learning?.samplesAdded || 0) > 0) learnLines.push(`🧠 已加 AI 语义样本:${Number(learning.samplesAdded)} 条(来源 /spam 人工判定)`);
 		await editMessageText(env, callback.message?.chat?.id, callback.message?.message_id,
 			`✅ 已确认，用户 <code>${userId}</code> 已加黑并全群封禁。\n${renderBanAllReceipt(result)}` +
-			`\n🧹 已清扫消息 ${sweep.deleted} 条${sweepNote}`).catch(() => {});
+			`\n🧹 已清扫消息 ${sweep.deleted} 条${sweepNote}` +
+			(learnLines.length ? '\n' + learnLines.join('\n') : '')).catch(() => {});
 		await tgCall(env, 'answerCallbackQuery', { callback_query_id: callback.id });
 		return;
 	}
